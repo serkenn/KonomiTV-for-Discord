@@ -43,7 +43,7 @@ const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'dist
 const sessions = new Map();
 /**
  * channel: みんなで見ている放送中のチャンネル。rec: みんなで見ている録画 (どちらか一方)。
- * @type {Map<string, {channel: string | null, rec: object | null, by: string | null, clients: Set<import('ws').WebSocket>}>}
+ * @type {Map<string, {channel: string | null, rec: object | null, by: string | null, rev: number, clients: Set<import('ws').WebSocket>}>}
  */
 const rooms = new Map();
 
@@ -641,7 +641,7 @@ const server = createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 
-function broadcast(room) {
+function broadcast(room, origin = null) {
     const members = [];
     const seen = new Set();
     for (const c of room.clients) {
@@ -655,8 +655,13 @@ function broadcast(room) {
         const elapsed = room.rec.playing ? (Date.now() - room.rec.at) / 1000 : 0;
         rec = { ...room.rec, pos: room.rec.pos + elapsed, at: undefined };
     }
-    const msg = JSON.stringify({ type: 'state', channel: room.channel, rec, by: room.by, members });
-    for (const c of room.clients) if (c.readyState === 1) c.send(msg);
+    const base = { type: 'state', channel: room.channel, rec, by: room.by, members, rev: room.rev };
+    const othersMsg = JSON.stringify(base);
+    const selfMsg = origin ? JSON.stringify({ ...base, fromSelf: true }) : null;
+    for (const c of room.clients) {
+        if (c.readyState !== 1) continue;
+        c.send(c === origin && selfMsg ? selfMsg : othersMsg);
+    }
 }
 
 server.on('upgrade', (req, socket, head) => {
@@ -672,7 +677,7 @@ server.on('upgrade', (req, socket, head) => {
         ws.user = session.user;
         ws.alive = true;
         let room = rooms.get(instance);
-        if (!room) rooms.set(instance, (room = { channel: null, rec: null, by: null, clients: new Set() }));
+        if (!room) rooms.set(instance, (room = { channel: null, rec: null, by: null, rev: 0, clients: new Set() }));
         room.clients.add(ws);
         broadcast(room);
 
@@ -688,7 +693,8 @@ server.on('upgrade', (req, socket, head) => {
                 room.channel = msg.channel;
                 room.rec = null;
                 room.by = session.user.name;
-                broadcast(room);
+                room.rev++;
+                broadcast(room, ws);
             } else if (
                 msg?.type === 'rec' &&
                 Number.isSafeInteger(msg.recordedId) &&
@@ -701,7 +707,8 @@ server.on('upgrade', (req, socket, head) => {
                 room.channel = null;
                 room.rec = { recordedId: msg.recordedId, pos: msg.pos, playing: msg.playing !== false, at: Date.now() };
                 room.by = session.user.name;
-                broadcast(room);
+                room.rev++;
+                broadcast(room, ws);
             } else if (
                 msg?.type === 'comments' &&
                 (msg.channel === null || (typeof msg.channel === 'string' && CHANNEL_ID_RE.test(msg.channel)))
