@@ -66,6 +66,8 @@ interface RoomState {
     rec: RecState | null;
     by: string | null;
     members: Member[];
+    rev?: number;
+    fromSelf?: boolean;
 }
 interface AuthorizeScopes {
     scope: Parameters<DiscordSDK['commands']['authorize']>[0]['scope'];
@@ -596,9 +598,9 @@ function renderProgress(): void {
 }
 
 /** 自分の再生状態 (どの録画の何秒目か、再生中か) をみんなに伝える */
-function announceRec(playing = !video.paused): void {
+function announceRec(playing = !video.paused, pos = recPlayer.position): void {
     if (!currentRec || !syncInput.checked || ws?.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'rec', recordedId: currentRec.record.id, pos: recPlayer.position, playing }));
+    ws.send(JSON.stringify({ type: 'rec', recordedId: currentRec.record.id, pos, playing }));
 }
 
 function playRecorded(record: RecordItem, value: string, position: number, playing: boolean, announce: boolean): void {
@@ -649,6 +651,7 @@ function leaveRecorded(): void {
 async function applyRemoteRec(rec: RecState, by: string | null): Promise<ApplyResult> {
     const seq = ++syncSeq;
     if (mode === 'rec' && currentRec?.record.id === rec.recordedId) {
+        if (seeking) return 'applied';
         // その場で変換する配信はシークすると取り直しになるので、ずれを大きめに許す
         const tolerance = currentRec.value.endsWith(':file') ? 3 : 8;
         if (Math.abs(recPlayer.position - rec.pos) > tolerance) recPlayer.seek(rec.pos);
@@ -696,25 +699,41 @@ function setupRecorded(): void {
     });
 
     playBtn.addEventListener('click', () => {
-        if (video.paused) playVideo();
+        const nextPlaying = video.paused;
+        if (nextPlaying) playVideo();
         else video.pause();
-        announceRec();
+        announceRec(nextPlaying);
+    });
+    const endSeekingIfIdle = () => {
+        if (!seeking) return;
+        seeking = false;
+        renderProgress();
+    };
+    seekInput.addEventListener('pointerdown', () => {
+        seeking = true;
     });
     seekInput.addEventListener('input', () => {
         seeking = true;
         renderProgress();
     });
     seekInput.addEventListener('change', () => {
+        const wasPlaying = !video.paused;
         seeking = false;
         recPlayer.seek(Number(seekInput.value));
         renderProgress();
-        announceRec();
+        announceRec(wasPlaying, recPlayer.position);
+    });
+    seekInput.addEventListener('pointercancel', endSeekingIfIdle);
+    seekInput.addEventListener('blur', endSeekingIfIdle);
+    // 同じ位置をクリックしただけだと change が発火しないので、次ティックで seeking を戻す
+    window.addEventListener('pointerup', () => {
+        if (seeking) window.setTimeout(endSeekingIfIdle, 0);
     });
     sourceSelect.addEventListener('change', () => {
         if (currentRec) playRecorded(currentRec.record, sourceSelect.value, recPlayer.position, !video.paused, true);
     });
 
-    for (const type of ['timeupdate', 'play', 'pause', 'durationchange'] as const) {
+    for (const type of ['timeupdate', 'seeked', 'play', 'pause', 'durationchange'] as const) {
         video.addEventListener(type, renderProgress);
     }
     video.addEventListener('waiting', () => {
@@ -924,7 +943,9 @@ function onRoomState(next: RoomState): void {
         chooseInitialChannel();
         return;
     }
-    if (!syncInput.checked) return;
+    if (!syncInput.checked || next.fromSelf) return;
+    // メンバーの出入りだけで選局・録画の状態が変わっていないときは、再生位置を上書きしない
+    if (previous && next.rev !== undefined && next.rev === previous.rev) return;
     if (next.rec) {
         void applyRemoteRec(next.rec, previous ? next.by : null);
         return;
@@ -1079,7 +1100,7 @@ function setupControls(qualities: string[]): void {
         stage.classList.remove('is-idle');
         window.clearTimeout(idleTimer);
         idleTimer = window.setTimeout(() => {
-            if (!video.paused && statusBox.hidden) stage.classList.add('is-idle');
+            if (!video.paused && statusBox.hidden && !seeking) stage.classList.add('is-idle');
         }, 3500);
     };
     for (const type of ['pointermove', 'pointerdown', 'keydown'] as const) stage.addEventListener(type, wake);

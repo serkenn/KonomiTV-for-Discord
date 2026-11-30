@@ -12,6 +12,8 @@ export class RecordedPlayer {
     private base = 0;
     /** file のとき、読み込みが終わったら移動する位置 */
     private pendingStart: number | null = null;
+    /** シークや再読み込みが完了して新しい位置が反映されるまで保持する目標位置 */
+    private pendingSeek: number | null = null;
     private fallbackDuration = 0;
 
     constructor(private readonly video: HTMLVideoElement) {
@@ -19,8 +21,23 @@ export class RecordedPlayer {
         video.addEventListener('loadedmetadata', () => {
             const start = this.pendingStart;
             this.pendingStart = null;
-            if (start !== null && this.source?.kind === 'file') this.video.currentTime = start;
+            if (start !== null && this.source?.kind === 'file') {
+                if (Math.abs(this.video.currentTime - start) > 0.05) {
+                    this.pendingSeek = start;
+                    this.video.currentTime = start;
+                } else {
+                    this.pendingSeek = null;
+                }
+            }
         });
+        video.addEventListener('seeked', () => {
+            if (this.source?.kind === 'file') this.pendingSeek = null;
+        });
+        for (const type of ['loadeddata', 'canplay', 'playing'] as const) {
+            video.addEventListener(type, () => {
+                if (this.source?.kind === 'transcode') this.pendingSeek = null;
+            });
+        }
     }
 
     get active(): boolean {
@@ -30,6 +47,7 @@ export class RecordedPlayer {
     /** 番組の先頭からの再生位置 (秒) */
     get position(): number {
         if (this.pendingStart !== null) return this.pendingStart;
+        if (this.pendingSeek !== null) return this.pendingSeek;
         return this.base + this.video.currentTime;
     }
 
@@ -59,8 +77,15 @@ export class RecordedPlayer {
         const target = Math.max(0, total > 1 ? Math.min(position, total - 1) : position);
         if (source.kind === 'file') {
             // 読み込み前なら、読み込み後に移動する位置を差し替える
-            if (this.video.readyState === HTMLMediaElement.HAVE_NOTHING) this.pendingStart = target;
-            else this.video.currentTime = target;
+            if (this.video.readyState === HTMLMediaElement.HAVE_NOTHING) {
+                this.pendingStart = target;
+                this.pendingSeek = target;
+            } else if (Math.abs(this.video.currentTime - target) > 0.05) {
+                this.pendingSeek = target;
+                this.video.currentTime = target;
+            } else {
+                this.pendingSeek = null;
+            }
             return;
         }
         const wasPlaying = !this.video.paused;
@@ -73,6 +98,7 @@ export class RecordedPlayer {
         this.source = null;
         this.base = 0;
         this.pendingStart = null;
+        this.pendingSeek = null;
         this.video.pause();
         this.video.removeAttribute('src');
         this.video.load();
@@ -84,10 +110,12 @@ export class RecordedPlayer {
         if (source.kind === 'file') {
             this.base = 0;
             this.pendingStart = position > 0 ? position : null;
+            this.pendingSeek = this.pendingStart;
             this.video.src = source.url;
         } else {
             this.base = Math.floor(position);
             this.pendingStart = null;
+            this.pendingSeek = this.base;
             this.video.src = source.url(this.base);
         }
         this.video.load();
